@@ -58,6 +58,8 @@ func fakeYNAB(t *testing.T) *httptest.Server {
 			txnJSON(txn1ID, "2026-03-04", -42500, "Whole Foods", "Groceries", "cleared", true),
 			txnJSON("22222222-2222-4222-8222-222222222222", "2026-03-05", -12000, "Whole Foods", "Groceries", "uncleared", false),
 			txnJSON("33333333-3333-4333-8333-333333333333", "2026-03-06", -80000, "Landlord", "Rent", "cleared", true),
+			uncategorizedJSON("44444444-4444-4444-8444-444444444444", "2026-03-07", -20000, "Transfer : Savings", "bbbbbbbb-7777-4777-8777-777777777777"),
+			uncategorizedJSON("55555555-5555-4555-8555-555555555555", "2026-03-08", -500, "Corner Shop", ""),
 		}})
 	})
 	mux.HandleFunc("/plans/last-used/transactions/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -98,6 +100,17 @@ func txnJSON(id, date string, amount int, payee, category, cleared string, appro
 		"category_id": "dddddddd-4444-4444-8444-444444444444",
 		"memo":        nil, "subtransactions": []any{},
 	}
+}
+
+// uncategorizedJSON mirrors what YNAB returns for a row with no category: the
+// name is the literal "Uncategorized" and only category_id is empty.
+func uncategorizedJSON(id, date string, amount int, payee, transferAccountID string) map[string]any {
+	t := txnJSON(id, date, amount, payee, "Uncategorized", "cleared", true)
+	t["category_id"] = nil
+	if transferAccountID != "" {
+		t["transfer_account_id"] = transferAccountID
+	}
+	return t
 }
 
 // connect wires a client to the server over the in-memory transport, which
@@ -214,7 +227,7 @@ func TestListAccountsHidesClosedAndTotals(t *testing.T) {
 
 func TestSearchTransactionsRendersLinesAndTotal(t *testing.T) {
 	out := callText(t, connect(t, false), "ynab_search_transactions", map[string]any{})
-	if !strings.Contains(out, "3 transactions") {
+	if !strings.Contains(out, "5 transactions") {
 		t.Fatalf("count missing: %s", out)
 	}
 	// Newest first by default, and the window is echoed so an empty result can
@@ -264,6 +277,26 @@ func TestSearchTransactionsTextFilter(t *testing.T) {
 	out := callText(t, connect(t, false), "ynab_search_transactions", map[string]any{"text": "landlord"})
 	if !strings.Contains(out, "1 transactions") || !strings.Contains(out, "Landlord") {
 		t.Fatalf("text filter did not narrow the result: %s", out)
+	}
+}
+
+// A transfer has no category to give, so it must not be reported as one that
+// needs one, through either filter that asks for uncategorized rows.
+func TestSearchTransactionsUncategorizedLeavesOutTransfers(t *testing.T) {
+	for _, args := range []map[string]any{
+		{"status": "uncategorized"},
+		{"category": "uncategorized"},
+	} {
+		out := callText(t, connect(t, false), "ynab_search_transactions", args)
+		if strings.Contains(out, "Transfer : Savings") {
+			t.Errorf("%v reported a transfer as uncategorized: %s", args, out)
+		}
+		if !strings.Contains(out, "Corner Shop") || !strings.Contains(out, "1 transactions") {
+			t.Errorf("%v left out the transaction that does need a category: %s", args, out)
+		}
+		if !strings.Contains(out, "1 transfer(s) left out") {
+			t.Errorf("%v dropped the transfer without saying so: %s", args, out)
+		}
 	}
 }
 

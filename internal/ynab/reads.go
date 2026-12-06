@@ -80,7 +80,13 @@ type Txn struct {
 	// IsSplitPart marks a row that is one leg of a split rather than a whole
 	// transaction. Only the scoped endpoints return these.
 	IsSplitPart bool
+	// TransferAccountID is set when the row moves money to or from another
+	// account in the budget. Such a row is never given a category, so it is not
+	// uncategorized in the sense of needing one.
+	TransferAccountID string
 }
+
+func (t Txn) IsTransfer() bool { return t.TransferAccountID != "" }
 
 func (a *API) Transactions(ctx context.Context, plan string, sc TransactionScope) ([]Txn, error) {
 	switch {
@@ -158,7 +164,8 @@ func fromDetails(in []TransactionDetail) []Txn {
 			PayeeName: strValue(t.PayeeName), CategoryName: strValue(t.CategoryName),
 			CategoryID: uuidValue(t.CategoryId), AccountName: t.AccountName, AccountID: t.AccountId.String(),
 			Cleared: string(t.Cleared), Approved: t.Approved, FlagColor: flag(t.FlagColor),
-			Memo: strValue(t.Memo),
+			Memo:              strValue(t.Memo),
+			TransferAccountID: uuidValue(t.TransferAccountId),
 		})
 	}
 	return out
@@ -182,6 +189,7 @@ func fromHybrids(in []HybridTransaction) []Txn {
 			CategoryID: uuidValue(t.CategoryId), AccountName: t.AccountName, AccountID: t.AccountId.String(),
 			Cleared: string(t.Cleared), Approved: t.Approved, FlagColor: flag(t.FlagColor),
 			Memo: strValue(t.Memo), IsSplitPart: t.Type == "subtransaction",
+			TransferAccountID: uuidValue(t.TransferAccountId),
 		})
 	}
 	return out

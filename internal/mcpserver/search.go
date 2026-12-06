@@ -33,7 +33,7 @@ type searchTransactionsInput struct {
 	Category  string  `json:"category,omitempty" jsonschema:"category name or id; pass 'uncategorized' for transactions with no category"`
 	Payee     string  `json:"payee,omitempty" jsonschema:"payee name or id"`
 	Text      string  `json:"text,omitempty" jsonschema:"match this text against the memo, payee and category names"`
-	Status    string  `json:"status,omitempty" jsonschema:"'uncategorized' or 'unapproved' to see only transactions needing attention"`
+	Status    string  `json:"status,omitempty" jsonschema:"'uncategorized' or 'unapproved' to see only transactions needing attention; transfers between accounts are never uncategorized, so they are left out"`
 	Cleared   string  `json:"cleared,omitempty" jsonschema:"'cleared', 'uncleared' or 'reconciled'"`
 	FlagColor string  `json:"flag_color,omitempty" jsonschema:"red, orange, yellow, green, blue or purple"`
 	MinAmount float64 `json:"min_amount,omitempty" jsonschema:"smallest amount to include, in currency units; spending is negative"`
@@ -68,7 +68,7 @@ func (s *Server) searchTransactions(ctx context.Context, _ *mcp.CallToolRequest,
 	// Only one scope is sent to YNAB, even when several filters are given; the
 	// rest are applied here. Account is preferred because it is the endpoint
 	// that returns whole transactions rather than split legs.
-	uncategorized := strings.EqualFold(in.Category, "uncategorized")
+	uncategorized := isUncategorized(in)
 	switch {
 	case in.Account != "":
 		ref, err := s.api.ResolveAccount(ctx, p, in.Account)
@@ -97,56 +97,73 @@ func (s *Server) searchTransactions(ctx context.Context, _ *mcp.CallToolRequest,
 	if err != nil {
 		return fail(err)
 	}
-	rows, err = s.filter(ctx, p, rows, in, uncategorized, scope)
+	rows, transfers, err := s.filter(ctx, p, rows, in, uncategorized, scope)
 	if err != nil {
 		return fail(err)
 	}
 
 	cf := s.currency(ctx, p)
 	window := fmt.Sprintf("%s → %s", since.Format("2006-01-02"), untilText(until, now))
+	var b strings.Builder
 	if in.GroupBy != "" && in.GroupBy != "none" {
-		return text(renderGroups(rows, in.GroupBy, window, cf)), nil, nil
+		b.WriteString(renderGroups(rows, in.GroupBy, window, cf))
+	} else {
+		if len(rows) > maxTxnScan {
+			return fail(fmt.Errorf("that matches %d transactions, too many to list. Narrow the dates or filters, or pass group_by to total them instead", len(rows)))
+		}
+		b.WriteString(renderTransactions(rows, in, window, cf))
 	}
-	if len(rows) > maxTxnScan {
-		return fail(fmt.Errorf("that matches %d transactions, too many to list. Narrow the dates or filters, or pass group_by to total them instead", len(rows)))
+	if transfers > 0 {
+		fmt.Fprintf(&b, "\n%d transfer(s) left out: transfers take no category.\n", transfers)
 	}
-	return text(renderTransactions(rows, in, window, cf)), nil, nil
+	return text(b.String()), nil, nil
+}
+
+// isUncategorized reports whether the caller asked for the transactions that
+// still need a category, through either of the two filters that ask it.
+func isUncategorized(in searchTransactionsInput) bool {
+	return strings.EqualFold(in.Category, "uncategorized") || strings.EqualFold(in.Status, "uncategorized")
 }
 
 // filter applies everything YNAB's own query parameters cannot express. The
 // scope filters are re-applied here for the case where more than one was given
-// and only the first went to the API.
-func (s *Server) filter(ctx context.Context, p string, rows []ynab.Txn, in searchTransactionsInput, uncategorized bool, scope ynab.TransactionScope) ([]ynab.Txn, error) {
+// and only the first went to the API. It also returns how many transfers it
+// left out of an uncategorized result, so the answer can say so.
+func (s *Server) filter(ctx context.Context, p string, rows []ynab.Txn, in searchTransactionsInput, uncategorized bool, scope ynab.TransactionScope) ([]ynab.Txn, int, error) {
 	var categoryID, payeeID, accountID string
 	if in.Category != "" && !uncategorized && scope.CategoryID == "" {
 		ref, err := s.api.ResolveTransactionCategory(ctx, p, in.Category)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		categoryID = ref.ID
 	}
 	if in.Payee != "" && scope.PayeeID == "" {
 		ref, err := s.api.ResolvePayee(ctx, p, in.Payee)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		payeeID = ref.ID
 	}
 	if in.Account != "" && scope.AccountID == "" {
 		ref, err := s.api.ResolveAccount(ctx, p, in.Account)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		accountID = ref.ID
 	}
 
 	needle := strings.ToLower(in.Text)
+	transfers := 0
 	out := rows[:0]
 	for _, t := range rows {
 		switch {
 		case categoryID != "" && t.CategoryID != categoryID,
 			accountID != "" && t.AccountID != accountID,
-			uncategorized && t.CategoryName != "",
+			// YNAB's own uncategorized filter returns rows whose category_id is
+			// empty, and the name of those is the literal "Uncategorized", so
+			// the id is what tells them apart.
+			uncategorized && t.CategoryID != "",
 			in.Cleared != "" && !strings.EqualFold(t.Cleared, in.Cleared),
 			in.FlagColor != "" && !strings.EqualFold(t.FlagColor, in.FlagColor),
 			in.MinAmount != 0 && t.Amount < toMilli(in.MinAmount),
@@ -154,6 +171,10 @@ func (s *Server) filter(ctx context.Context, p string, rows []ynab.Txn, in searc
 			continue
 		}
 		if needle != "" && !strings.Contains(strings.ToLower(t.Memo+" "+t.PayeeName+" "+t.CategoryName), needle) {
+			continue
+		}
+		if uncategorized && t.IsTransfer() {
+			transfers++
 			continue
 		}
 		out = append(out, t)
@@ -170,7 +191,7 @@ func (s *Server) filter(ctx context.Context, p string, rows []ynab.Txn, in searc
 		}
 		out = kept
 	}
-	return out, nil
+	return out, transfers, nil
 }
 
 func renderTransactions(rows []ynab.Txn, in searchTransactionsInput, window string, cf *ynab.CurrencyFormat) string {
