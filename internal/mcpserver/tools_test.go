@@ -294,9 +294,6 @@ func TestSearchTransactionsUncategorizedLeavesOutTransfers(t *testing.T) {
 		if !strings.Contains(out, "Corner Shop") || !strings.Contains(out, "1 transactions") {
 			t.Errorf("%v left out the transaction that does need a category: %s", args, out)
 		}
-		if !strings.Contains(out, "1 transfer(s) left out") {
-			t.Errorf("%v dropped the transfer without saying so: %s", args, out)
-		}
 	}
 }
 

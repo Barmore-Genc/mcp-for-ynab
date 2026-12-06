@@ -97,26 +97,20 @@ func (s *Server) searchTransactions(ctx context.Context, _ *mcp.CallToolRequest,
 	if err != nil {
 		return fail(err)
 	}
-	rows, transfers, err := s.filter(ctx, p, rows, in, uncategorized, scope)
+	rows, err = s.filter(ctx, p, rows, in, uncategorized, scope)
 	if err != nil {
 		return fail(err)
 	}
 
 	cf := s.currency(ctx, p)
 	window := fmt.Sprintf("%s → %s", since.Format("2006-01-02"), untilText(until, now))
-	var b strings.Builder
 	if in.GroupBy != "" && in.GroupBy != "none" {
-		b.WriteString(renderGroups(rows, in.GroupBy, window, cf))
-	} else {
-		if len(rows) > maxTxnScan {
-			return fail(fmt.Errorf("that matches %d transactions, too many to list. Narrow the dates or filters, or pass group_by to total them instead", len(rows)))
-		}
-		b.WriteString(renderTransactions(rows, in, window, cf))
+		return text(renderGroups(rows, in.GroupBy, window, cf)), nil, nil
 	}
-	if transfers > 0 {
-		fmt.Fprintf(&b, "\n%d transfer(s) left out: transfers take no category.\n", transfers)
+	if len(rows) > maxTxnScan {
+		return fail(fmt.Errorf("that matches %d transactions, too many to list. Narrow the dates or filters, or pass group_by to total them instead", len(rows)))
 	}
-	return text(b.String()), nil, nil
+	return text(renderTransactions(rows, in, window, cf)), nil, nil
 }
 
 // isUncategorized reports whether the caller asked for the transactions that
@@ -127,34 +121,32 @@ func isUncategorized(in searchTransactionsInput) bool {
 
 // filter applies everything YNAB's own query parameters cannot express. The
 // scope filters are re-applied here for the case where more than one was given
-// and only the first went to the API. It also returns how many transfers it
-// left out of an uncategorized result, so the answer can say so.
-func (s *Server) filter(ctx context.Context, p string, rows []ynab.Txn, in searchTransactionsInput, uncategorized bool, scope ynab.TransactionScope) ([]ynab.Txn, int, error) {
+// and only the first went to the API.
+func (s *Server) filter(ctx context.Context, p string, rows []ynab.Txn, in searchTransactionsInput, uncategorized bool, scope ynab.TransactionScope) ([]ynab.Txn, error) {
 	var categoryID, payeeID, accountID string
 	if in.Category != "" && !uncategorized && scope.CategoryID == "" {
 		ref, err := s.api.ResolveTransactionCategory(ctx, p, in.Category)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		categoryID = ref.ID
 	}
 	if in.Payee != "" && scope.PayeeID == "" {
 		ref, err := s.api.ResolvePayee(ctx, p, in.Payee)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		payeeID = ref.ID
 	}
 	if in.Account != "" && scope.AccountID == "" {
 		ref, err := s.api.ResolveAccount(ctx, p, in.Account)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		accountID = ref.ID
 	}
 
 	needle := strings.ToLower(in.Text)
-	transfers := 0
 	out := rows[:0]
 	for _, t := range rows {
 		switch {
@@ -174,7 +166,6 @@ func (s *Server) filter(ctx context.Context, p string, rows []ynab.Txn, in searc
 			continue
 		}
 		if uncategorized && t.IsTransfer() {
-			transfers++
 			continue
 		}
 		out = append(out, t)
@@ -191,7 +182,7 @@ func (s *Server) filter(ctx context.Context, p string, rows []ynab.Txn, in searc
 		}
 		out = kept
 	}
-	return out, transfers, nil
+	return out, nil
 }
 
 func renderTransactions(rows []ynab.Txn, in searchTransactionsInput, window string, cf *ynab.CurrencyFormat) string {
